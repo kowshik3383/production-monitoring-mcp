@@ -1,11 +1,6 @@
 #!/usr/bin/env node
 import { Command } from "commander";
-import { startMcpServer } from "./server.js";
-import { runSetupWizard } from "./cli/wizard.js";
-import { runDoctor } from "./cli/doctor.js";
-import { autoInstallClients, getRecommendedConfigSnippet } from "./cli/installer.js";
 import { runDemoSimulation } from "./cli/demo.js";
-import { clearStoredConfig, getConfigFilePath } from "./config/store.js";
 
 const program = new Command();
 
@@ -17,15 +12,14 @@ program
 program
   .command("demo")
   .description("Run a deterministic offline simulation of an incident triage investigation")
-  .action(async () => {
-    await runDemoSimulation();
-  });
+  .action(runDemoSimulation);
 
 program
   .command("init")
   .description("Interactive terminal wizard to configure API tokens and AI clients")
   .action(async () => {
     try {
+      const { runSetupWizard } = await import("./cli/wizard.js");
       await runSetupWizard();
     } catch (err: any) {
       console.error("Setup error:", err.message);
@@ -38,6 +32,7 @@ program
   .description("Run health checks and verify connectivity with all configured services")
   .action(async () => {
     try {
+      const { runDoctor } = await import("./cli/doctor.js");
       await runDoctor();
     } catch (err: any) {
       console.error("Doctor error:", err.message);
@@ -48,7 +43,8 @@ program
 program
   .command("install")
   .description("Auto-configure Claude Desktop and local AI clients")
-  .action(() => {
+  .action(async () => {
+    const { autoInstallClients, getRecommendedConfigSnippet } = await import("./cli/installer.js");
     const results = autoInstallClients();
     if (results.length > 0) {
       for (const r of results) {
@@ -68,7 +64,8 @@ program
 program
   .command("reset")
   .description("Clear all locally stored credentials from this machine")
-  .action(() => {
+  .action(async () => {
+    const { clearStoredConfig, getConfigFilePath } = await import("./config/store.js");
     clearStoredConfig();
     console.log(`✅ Cleared all stored credentials from: ${getConfigFilePath()}`);
   });
@@ -78,6 +75,7 @@ program
   .description("Start the MCP Server on stdio transport (default when invoked by AI agents)")
   .action(async () => {
     try {
+      const { startMcpServer } = await import("./server.js");
       await startMcpServer();
     } catch (err: any) {
       console.error("Fatal MCP server error:", err);
@@ -85,4 +83,4 @@ program
     }
   });
 
-program.parse(process.argv);
+await program.parseAsync(process.argv);

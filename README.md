@@ -92,6 +92,25 @@ sequenceDiagram
 
 ---
 
+## Reproduce the offline incident demo
+
+From a checkout with Node.js 22.12 or newer:
+
+```sh
+npm ci
+npm run build
+node dist/index.js demo
+```
+
+The demo reads a synthetic fixture from the bundle and runs the real diff parser,
+path normalization, and evidence scoring. It uses fixed timestamps and never
+loads account configuration or contacts providers. Expect a
+`HIGH_CONFIDENCE_REGRESSION` verdict for the fixture, with
+`src/services/checkout.ts:143` matching the line that reads `billingConfig.taxRate`
+and the first error appearing four minutes after deployment. The displayed
+confidence is the engine's score for these synthetic inputs. The recommended
+action is printed for illustration.
+
 ## ⚙️ Quick Start (Interactive Setup Wizard)
 
 ### 1. Run the Setup Wizard
