@@ -106,8 +106,8 @@ export function registerIntelligenceTools(server: McpServer, ctx: ToolContext): 
 
         if (cand) {
           briefing += `### 🎯 Suspected Root Cause\n`;
-          briefing += `• **Offending File:** \`${cand.file}${cand.line ? `:${cand.line}` : ""}\`\n`;
-          if (cand.commitSha) briefing += `• **Introduced in Commit:** \`${cand.commitSha.slice(0, 7)}\`\n`;
+          briefing += `• **Matched File:** \`${cand.file}${cand.line ? `:${cand.line}` : ""}\`\n`;
+          if (cand.commitSha) briefing += `• **Target Deployment Commit:** \`${cand.commitSha.slice(0, 7)}\`\n`;
           if (cand.commitAuthor) briefing += `• **Author:** ${cand.commitAuthor}\n`;
           if (cand.commitMessage) briefing += `• **Commit Message:** "${cand.commitMessage.split("\n")[0]}"\n`;
           briefing += `• **Sentry Error:** ${cand.errorTitle}\n\n`;

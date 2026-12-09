@@ -1,16 +1,16 @@
-import { SentryProvider } from "../providers/sentry.js";
-import { GitHubProvider } from "../providers/github.js";
-import { VercelProvider } from "../providers/vercel.js";
-import { BetterStackProvider } from "../providers/betterstack.js";
-import { CloudflareProvider } from "../providers/cloudflare.js";
+import type { SentryProvider } from "../providers/sentry.js";
+import type { GitHubProvider } from "../providers/github.js";
+import type { VercelProvider } from "../providers/vercel.js";
+import type { BetterStackProvider } from "../providers/betterstack.js";
+import type { CloudflareProvider } from "../providers/cloudflare.js";
 import { normalizeFilePath, arePathsEquivalent } from "../core/normalization/path.js";
 import { parseGitDiff, ParsedFileDiff } from "../core/diff/parser.js";
 import {
   evaluateIncidentEvidence,
   IncidentEvaluation,
-  CandidateRootCause,
 } from "../core/evidence/model.js";
 import {
+  DeploymentDiff,
   UnifiedDeployment,
   UnifiedError,
   UnifiedErrorDetails,
@@ -37,11 +37,11 @@ export interface EnhancedIncidentReport {
 
 export class CorrelationService {
   constructor(
-    private sentry: SentryProvider,
-    private github: GitHubProvider,
-    private vercel: VercelProvider,
-    private betterstack?: BetterStackProvider,
-    private cloudflare?: CloudflareProvider
+    private sentry: Pick<SentryProvider, "isConfigured" | "getRecentErrors" | "getErrorDetails">,
+    private github: Pick<GitHubProvider, "isConfigured" | "getDeployments" | "compareDeployments">,
+    private vercel: Pick<VercelProvider, "isConfigured" | "getDeployments">,
+    private betterstack?: Pick<BetterStackProvider, "isConfigured" | "getMonitors">,
+    private cloudflare?: Pick<CloudflareProvider, "isConfigured" | "getHttpAnalytics">
   ) {}
 
   /**
@@ -59,6 +59,7 @@ export class CorrelationService {
     const environment = params.environment || "production";
     const timeframe = params.timeframe || "24h";
 
+    const caveats: string[] = [];
     let targetDeployment: UnifiedDeployment | undefined;
     let previousDeployment: UnifiedDeployment | undefined;
 
@@ -71,18 +72,15 @@ export class CorrelationService {
           limit: 5,
         });
 
-        if (deployments.length > 0) {
-          if (params.deploymentId) {
-            const idx = deployments.findIndex((d) => d.id === params.deploymentId);
-            targetDeployment = deployments[idx];
-            previousDeployment = deployments[idx + 1];
-          } else {
-            targetDeployment = deployments[0];
-            previousDeployment = deployments[1];
-          }
+        const index = params.deploymentId
+          ? deployments.findIndex((deployment) => deployment.id === params.deploymentId)
+          : 0;
+        if (index >= 0) {
+          targetDeployment = deployments[index];
+          previousDeployment = deployments[index + 1];
         }
       } catch {
-        // Continue to fallback
+        caveats.push("Vercel deployments were unavailable");
       }
     }
 
@@ -96,40 +94,36 @@ export class CorrelationService {
           limit: 5,
         });
 
-        if (ghDeploys.length > 0) {
-          targetDeployment = {
-            id: ghDeploys[0].id,
+        const index = params.deploymentId
+          ? ghDeploys.findIndex((deployment) => deployment.id === params.deploymentId)
+          : 0;
+        if (index >= 0) {
+          const toDeployment = (deployment: (typeof ghDeploys)[number]): UnifiedDeployment => ({
+            id: deployment.id,
             name: params.serviceOrProject,
             state: "READY",
-            environment: ghDeploys[0].environment,
-            creator: ghDeploys[0].creator,
-            createdAt: ghDeploys[0].createdAt,
-            commitSha: ghDeploys[0].sha,
+            environment: deployment.environment,
+            creator: deployment.creator,
+            createdAt: deployment.createdAt,
+            commitSha: deployment.sha,
             provider: "github",
-          };
-          if (ghDeploys[1]) {
-            previousDeployment = {
-              id: ghDeploys[1].id,
-              name: params.serviceOrProject,
-              state: "READY",
-              environment: ghDeploys[1].environment,
-              creator: ghDeploys[1].creator,
-              createdAt: ghDeploys[1].createdAt,
-              commitSha: ghDeploys[1].sha,
-              provider: "github",
-            };
-          }
+          });
+          if (ghDeploys[index]) targetDeployment = toDeployment(ghDeploys[index]);
+          if (ghDeploys[index + 1]) previousDeployment = toDeployment(ghDeploys[index + 1]);
         }
       } catch {
-        // Fallback
+        caveats.push("GitHub deployment lookup was unavailable");
       }
+    }
+    if (!targetDeployment) {
+      caveats.push(params.deploymentId
+        ? "The requested deployment could not be verified"
+        : "No target deployment could be verified");
     }
 
     // 2. Fetch and parse Git Diff
     let parsedDiffMap = new Map<string, ParsedFileDiff>();
-    let rawDiffFiles: any[] = [];
-    let headCommitMeta: any;
-    let totalCommitsCount = 0;
+    let comparison: DeploymentDiff | undefined;
 
     if (
       this.github.isConfigured() &&
@@ -139,33 +133,35 @@ export class CorrelationService {
       previousDeployment?.commitSha
     ) {
       try {
-        const codeChanges = await this.github.compareDeployments({
+        comparison = await this.github.compareDeployments({
           owner: params.owner,
           repo: params.repo,
           base: previousDeployment.commitSha,
           head: targetDeployment.commitSha,
         });
 
-        rawDiffFiles = codeChanges.files;
-        totalCommitsCount = codeChanges.totalCommits || codeChanges.commits.length;
-        parsedDiffMap = parseGitDiff(codeChanges.files);
-        headCommitMeta = codeChanges.commits[codeChanges.commits.length - 1];
+        parsedDiffMap = parseGitDiff(comparison.files);
+        if (comparison.files.some((file) => !file.patch && file.status !== "removed")) {
+          caveats.push("Some GitHub diff files did not include patch text");
+        }
       } catch {
-        // Diff comparison unavailable
+        caveats.push("GitHub deployment diff was unavailable");
       }
+    } else {
+      caveats.push("Git diff comparison needs GitHub repository details and two deployment commit SHAs");
     }
+    const headCommitMeta = comparison?.commits.find(({ sha }) => sha === targetDeployment?.commitSha);
 
     // 3. Inspect Edge and Infrastructure Signals
-    let edgeSpikeCorrelated = false;
     if (this.cloudflare && this.cloudflare.isConfigured()) {
       try {
         const analytics = await this.cloudflare.getHttpAnalytics({ sinceMinutesAgo: 60 });
         const rate = parseFloat(analytics.errorRate5xx);
         if (rate > 1.0 || (analytics.statusCodes?.["5xx"] || 0) > 5) {
-          edgeSpikeCorrelated = true;
+          caveats.push("Cloudflare reported elevated aggregate 5xx errors without deployment timing evidence");
         }
       } catch {
-        // Cloudflare query fallback
+        caveats.push("Cloudflare HTTP telemetry was unavailable");
       }
     }
 
@@ -175,12 +171,14 @@ export class CorrelationService {
         const monitors = await this.betterstack.getMonitors();
         uptimeDownCount = monitors.filter((m) => m.status === "down").length;
       } catch {
-        // Better Stack fallback
+        caveats.push("Better Stack monitor status was unavailable");
       }
     }
 
     // 4. Query Sentry for candidate errors (filtered by environment)
     let suspectErrors: UnifiedError[] = [];
+    let hasStackTrace = false;
+    let unavailableDetails = 0;
     let bestEvaluation: IncidentEvaluation | null = null;
 
     if (this.sentry.isConfigured()) {
@@ -192,19 +190,16 @@ export class CorrelationService {
           limit: 10,
         });
 
-        const deployTime = targetDeployment?.readyAt
-          ? new Date(targetDeployment.readyAt).getTime()
-          : targetDeployment?.createdAt
-          ? new Date(targetDeployment.createdAt).getTime()
-          : Date.now();
+        const deployTime = Date.parse(targetDeployment?.readyAt || targetDeployment?.createdAt || "");
 
-        // Inspect top errors to find the strongest candidate
+        // Inspect top errors to find the strongest candidate.
         for (const err of suspectErrors.slice(0, 5)) {
           try {
             const details: UnifiedErrorDetails = await this.sentry.getErrorDetails(err.id);
-            const errFirstSeen = new Date(err.firstSeen).getTime();
-            const minutesDiff = Math.max(0, Math.round((errFirstSeen - deployTime) / (60 * 1000)));
-            const isPostDeploy = errFirstSeen >= deployTime - 5 * 60 * 1000; // 5m grace period
+            hasStackTrace ||= details.stacktrace.length > 0;
+            const gap = (Date.parse(err.firstSeen) - deployTime) / 60_000;
+            const isPostDeploy = Number.isFinite(gap) ? gap >= 0 : null;
+            const minutesDiff = isPostDeploy === null ? null : Math.round(gap);
 
             for (const frame of details.stacktrace) {
               const normFrameFile = normalizeFilePath(frame.filename);
@@ -232,7 +227,7 @@ export class CorrelationService {
                     temporal: {
                       minutesBetweenDeployAndError: minutesDiff,
                       isPostDeploy,
-                      edgeSpikeCorrelated,
+                      edgeSpikeCorrelated: false,
                     },
                     candidateMeta: {
                       functionName: frame.function,
@@ -244,12 +239,6 @@ export class CorrelationService {
                     },
                   });
 
-                  if (uptimeDownCount > 0) {
-                    candidateEval.confidence.caveats.push(
-                      `Better Stack detects ${uptimeDownCount} monitor(s) currently down`
-                    );
-                  }
-
                   // Track the highest confidence candidate
                   if (!bestEvaluation || candidateEval.confidence.score > bestEvaluation.confidence.score) {
                     bestEvaluation = candidateEval;
@@ -258,12 +247,14 @@ export class CorrelationService {
               }
             }
           } catch {
-            // Ignore individual error parsing failures
+            unavailableDetails++;
           }
         }
       } catch {
-        // Sentry query failed
+        caveats.push("Sentry error listing was unavailable");
       }
+    } else {
+      caveats.push("Sentry is unconfigured");
     }
 
     // Default evaluation if no candidate matched
@@ -278,16 +269,20 @@ export class CorrelationService {
         runtime: {
           errorCount: suspectErrors.reduce((sum, e) => sum + e.count, 0),
           affectedUsers: suspectErrors.reduce((sum, e) => sum + e.userCount, 0),
-          isUnresolved: suspectErrors.length > 0,
-          hasStackTrace: false,
+          isUnresolved: suspectErrors.some((error) => error.status === "unresolved"),
+          hasStackTrace,
         },
         temporal: {
-          minutesBetweenDeployAndError: 0,
-          isPostDeploy: false,
-          edgeSpikeCorrelated,
+          minutesBetweenDeployAndError: null,
+          isPostDeploy: null,
+          edgeSpikeCorrelated: false,
         },
       });
     }
+
+    if (unavailableDetails > 0) caveats.push(`Sentry details were unavailable for ${unavailableDetails} inspected error(s)`);
+    if (uptimeDownCount > 0) caveats.push(`Better Stack detects ${uptimeDownCount} monitor(s) currently down`);
+    bestEvaluation.confidence.caveats.push(...caveats);
 
     return {
       timestamp: new Date().toISOString(),
@@ -298,15 +293,14 @@ export class CorrelationService {
       },
       targetDeployment,
       previousDeployment,
-      codeChangesSummary:
-        targetDeployment?.commitSha && previousDeployment?.commitSha
-          ? {
-              totalCommits: totalCommitsCount || (rawDiffFiles.length > 0 ? 1 : 0),
-              filesModifiedCount: rawDiffFiles.length,
-              baseSha: previousDeployment.commitSha,
-              headSha: targetDeployment.commitSha,
-            }
-          : undefined,
+      codeChangesSummary: comparison
+        ? {
+            totalCommits: comparison.totalCommits,
+            filesModifiedCount: comparison.files.length,
+            baseSha: comparison.baseSha,
+            headSha: comparison.headSha,
+          }
+        : undefined,
       evaluation: bestEvaluation,
       topErrors: suspectErrors.slice(0, 5),
     };

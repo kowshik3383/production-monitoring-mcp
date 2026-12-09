@@ -23,8 +23,8 @@ export interface RuntimeEvidence {
 }
 
 export interface TemporalEvidence {
-  minutesBetweenDeployAndError: number;
-  isPostDeploy: boolean;
+  minutesBetweenDeployAndError: number | null;
+  isPostDeploy: boolean | null;
   edgeSpikeCorrelated: boolean;
   dimensionScore: number; // 0.0 to 1.0
 }
@@ -89,8 +89,8 @@ export function evaluateIncidentEvidence(params: {
     hasStackTrace: boolean;
   };
   temporal: {
-    minutesBetweenDeployAndError: number;
-    isPostDeploy: boolean;
+    minutesBetweenDeployAndError: number | null;
+    isPostDeploy: boolean | null;
     edgeSpikeCorrelated: boolean;
   };
   candidateMeta?: {
@@ -145,7 +145,7 @@ export function evaluateIncidentEvidence(params: {
 
   // 3. Temporal Evidence Dimension
   let temporalScore = 0;
-  if (params.temporal.isPostDeploy) {
+  if (params.temporal.isPostDeploy && params.temporal.minutesBetweenDeployAndError !== null) {
     if (params.temporal.minutesBetweenDeployAndError <= 15) {
       temporalScore += 0.6;
       basis.push(
@@ -160,8 +160,10 @@ export function evaluateIncidentEvidence(params: {
       temporalScore += 0.2;
     }
     caveats.push("Temporal correlation supports causation but does not prove it");
-  } else {
+  } else if (params.temporal.isPostDeploy === false) {
     caveats.push("Error was already active before this deployment");
+  } else {
+    caveats.push("Deployment and error timing could not be correlated");
   }
 
   if (params.temporal.edgeSpikeCorrelated) {
@@ -184,7 +186,7 @@ export function evaluateIncidentEvidence(params: {
     level = "HIGH_CONFIDENCE";
     verdict = "HIGH_CONFIDENCE_REGRESSION";
     recommendation = `Roll back deployment ${params.candidateMeta?.commitSha?.slice(0, 7) || ""} or revert commits modifying ${params.code.matchedFile}.`;
-  } else if ((compositeScore >= 0.60 && params.code.fileMatch) || (params.code.fileMatch && params.temporal.isPostDeploy)) {
+  } else if (params.code.fileMatch && params.temporal.isPostDeploy) {
     level = "LIKELY_REGRESSION";
     verdict = "LIKELY_REGRESSION";
     recommendation = `Investigate recent changes to ${params.code.matchedFile}; consider hotfix or partial rollback.`;
